@@ -76,7 +76,121 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor):
         return self.weight * self._norm(x.float()).type_as(x)
-     
+
+def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    batch_size, seq_len, n_kv_heads, head_dim = x.shape
+    if n_rep == 1:
+        return x
+    else:
+        return (
+            # (B, seq_len, n_kv_heads, 1, head_dim)
+            x[:, :, :, None, :]
+            .expand(batch_size, seq_len, n_kv_heads, n_rep, head_dim)
+            .reshape(batch_size, seq_len, n_kv_heads * n_rep, head_dim)
+        )
+
+class SelfAttention(nn.Module):
+
+    def __init__(self, args: ModelArgs):
+        super().__init__()
+
+        # Indicates the number of heads for the key and values
+        self.n_kv_heads = args.n_heads if args.n_kv_heads is None else args.n_kv_heads
+        # Indicates the number of heads for the queries
+        self.n_heads_q = args.n_heads
+        # Indicates how many times the heads of keys and values should be repeated to match the head of the queries
+        self.n_rep = self.n_heads_q // self.n_kv_heads
+        # Indicates the dimension of each head
+        self.head_dim = args.dim // args.n_heads
+
+        self.wq = nn.Linear(args.dim, self.n_heads_q * self.head_dim, bias=False)
+        self.wk = nn.Linear(args.dim, self.n_kv_heads * self.head_dim, bias = False)
+        self.wv = nn.Linear(args.dim, self.n_kv_heads * self.head_dim, bias =False)
+        self.wo = nn.Linear(args.n_heads * self.head_dim, args.dim, bias =False)
+
+        self.cache_k = torch.zeros((args.max_batch_size, args.max_seq_len, self.n_kv_heads, self.head_dim))
+        self.cache_v = torch.zeros((args.max_batch_size, args.max_seq_len, self.n_kv_heads, self.head_dim))
+
+
+    def forward(self, x: torch.Tensor, start_pos:int, freqs_complex:torch.Tensor):
+        # x: (batch_size, seq_len, dim) = (batch_Size, 1, dim)
+
+        batch_size, seq_len, _ = x.shape
+
+        # (B, 1, Dim) -> (B, 1, H_Q, head_dim)
+        xq = self.wq(x)
+        # (B, 1, Dim) -> (B, 1, H_KV, head_dim)
+        xk = self.wk(x)
+        # (B, 1, Dim) -> (B, 1, H_KV, head_dim)
+        xv = self.wv(x)
+
+        # (B, 1, H_Q, head_dim) -> (B, 1 , H_Q, head_dim)
+        xq = xq.view(batch_size, seq_len, self.n_heads_q, self.head_dim)
+        xk = xk.view(batch_size, seq_len, self.n_kv_heads, self.head_dim)
+        xv = xv.view(batch_size, seq_len, self.n_kv_heads, self.head_dim)
+
+        xq = apply_rotary_embeddings(xq, freqs_complex, device = x.device)
+        xk = apply_rotary_embeddings(xk, freqs_complex, device = x.device)
+
+        # Update the cache with the new keys and values
+        self.cache_k[: batch_size, start_pos: start_pos + seq_len] = xk
+        self.cache_v[: batch_size, start_pos: start_pos + seq_len] = xv
+
+        # Retrieve the cached keys and values 
+        # (B, seq_len_KV, H_KV, head_dim)
+        keys = self.cache_k[: batch_size, : start_pos + seq_len]
+        values = self.cache_v[: batch_size, : start_pos + seq_len]
+
+        # Repeat the keys and values to match the number of query heads
+        # (B, seq_len_KV, H_Q, head_dim)
+        
+        keys = repeat_kv(keys, self.n_rep)
+        values = repeat_kv(values, self.n_rep)
+
+
+        # (B, 1, H_Q, head_dim) --> (B, H_Q, 1, head_dim)
+        xq = xq.transpose(1, 2)
+        keys = keys.transpose(1, 2)
+        values = values.transpose(1, 2)
+
+        # (B, H_Q, q, head_dim) @ (B, H_Q, head_dim, seq_len_KV) --> (B, H_Q, 1, seq_len_kv)
+        scores = torch.matmul(xq, keys.transpose(2, 3)) / math.sqrt(self.head_dim)
+        scores = F.softmax(scores.float(), dim=-1).type_as(xq)
+
+        # (B, H_Q, 1, seq_len_kv) @ (B, H_Q, seq_len_kv, head_dim) -->  (B, H_Q, 1, head_dim)
+        output = torch.matmul(scores, values)
+
+        # (B, H_Q, 1, head_dim) --> (B, 1, H_Q, head_dim) --> (B, 1, dim)
+        output = (output.transpose(1, 2).contiguous().view(batch_size, seq_len, -1))
+        
+        return self.wo(output) # (B, 1, dim) --> (B, 1, dim)
+
+class FeedForward(nn.Module):
+
+    def __init__(self, args: ModelArgs):
+        super().__init__()
+        hidden_dim = 4 * args.dim
+        hidden_dim = int(2 * hidden_dim / 3)
+
+        if args.ffn_dim_multiplier is  not None:
+            hidden_dim = int(args.ffn_dim_multiplier * hidden_dim)
+
+        # Round the hidden_dim to the nearest multiple of args.multiple_of parameter
+        hidden_dim = args.multiple_of * ((hidden_dim + args.multiple_of - 1) // args.multiple_of)
+
+        self.w1 = nn.Linear(args.dim, hidden_dim, bias = False)
+        self.w2 = nn.Linear(hidden_dim, args.dim, bias = False)
+        self.w3 = nn.Linear(args.dim, hidden_dim, bias = False)
+
+    def forward(self, x: torch.Tensor):
+        swish = F.silu(self.w1(x))
+        x_v = self.w3(x)
+        x = swish * x_v
+        x = self.w2(x)
+        return x
+
+
+
 class EncoderBlock(nn.Module):
 
     def __init__(self, args: ModelArgs):
@@ -84,7 +198,7 @@ class EncoderBlock(nn.Module):
         self.n_heads = args.n_heads
         self.dim = args.dim
         self.head_dim = args.dim // args.n_heads
-        self.attention - SelfAttention(args)
+        self.attention = SelfAttention(args)
         self.feed_forward = FeedForward(args)
 
         # Normalization before attention
@@ -104,7 +218,7 @@ class Transformer(nn.Module):
         super().__init__()
         assert args.vocab_size != -1, "vocab_size must be set"
         self.args = args
-        self.vocab_size = args.
+        self.vocab_size = args.vocab_size
         self.n_layers = args.n_layers
         self.tok_embeddings = nn.Embedding(self.vocab_size, args.dim)
         self.layers = nn.ModuleList()
